@@ -1,0 +1,30 @@
+<!-- backend/templates/index.html -->
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Crowd & Fight Detection</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script>
+        async function fetchData() {
+            const res = await fetch('/data');
+            const data = await res.json();
+            document.getElementById('count').innerText = data.count;
+            document.getElementById('density').innerText = data.density;
+            document.getElementById('status').innerText = data.status;
+        }
+        setInterval(fetchData, 1000);
+    </script>
+</head>
+<body>
+    <h1>Crowd Density & Abnormal Behavior Monitor</h1>
+    
+    <div class="info-panel">
+        <p><strong>Total People Count:</strong> <span id="count">Loading...</span></p>
+        <p><strong>Density:</strong> <span id="density">Loading...</span></p>
+        <p><strong>Density Status:</strong> <span id="status">Loading...</span></p>
+    </div>
+    <div class="video-frame">
+        <img src="/video" />
+    </div>
+</body>
+</html>
