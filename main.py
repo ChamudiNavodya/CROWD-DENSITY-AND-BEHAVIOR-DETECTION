@@ -1,4 +1,3 @@
-# main.py
 import cv2, time, numpy as np
 from threading import Lock
 from ultralytics import YOLO
@@ -6,13 +5,12 @@ import supervision as sv
 
 from fight_detector import FightDetector, FightConfig
 
-
 # ---------- Shared state used by Flask ----------
 LATEST = {
     "count": 0,
-    "density_value": 0.0,      # people/m^2 (if calibrated)
-    "density_level": "LOW",    # LOW | MEDIUM | HIGH
-    "capacity_ratio": 0.0,     # 0..1+ (count / CAPACITY)
+    "density_value": 0.0,
+    "density_level": "LOW",
+    "capacity_ratio": 0.0,
     "abnormal": False,
     "abnormal_label": "normal",
     "abnormal_conf": 0.0,
@@ -21,12 +19,14 @@ LATEST = {
 SLOCK = Lock()
 
 # ---------- Config ----------
-MODEL_PATH = "yolov8n.pt"      # swap to yolov8l.pt on GPU
-ZONE_POLY_NORM = np.array([[0,0],[1,0],[1,1],[0,1]], dtype=float)  # full frame
-PIXELS_PER_METER = 100.0       # quick calibration; update with homography if needed
-CAPACITY = 60                  # max safe people for this camera's zone
-BANDS = (0.50, 0.85)           # LOW ≤ 0.50 < MEDIUM ≤ 0.85 < HIGH
-EMA_ALPHA = 0.2                # temporal smoothing for count
+MODEL_PATH = "./yolov8n.pt"
+ZONE_POLY_NORM = np.array([[0,0],[1,0],[1,1],[0,1]], dtype=float)
+PIXELS_PER_METER = 100.0
+CAPACITY = 60
+BANDS = (0.50, 0.85)
+EMA_ALPHA = 0.2
+YOLO_SKIP = 30   # run YOLO every N frames
+
 
 def density_band(ratio: float) -> str:
     low, med = BANDS
@@ -34,13 +34,20 @@ def density_band(ratio: float) -> str:
     if ratio > low: return "MEDIUM"
     return "LOW"
 
+
 def update_latest(**kwargs):
     with SLOCK:
         for k,v in kwargs.items():
             LATEST[k] = v
 
+
 def main(output=False, cam=0, desired_w=1280, desired_h=720, fps_limit=0):
-    cap = cv2.VideoCapture(cam)
+    # cam can be int (webcam) or str (video path)
+    if isinstance(cam, int):
+        cap = cv2.VideoCapture(cam, cv2.CAP_DSHOW)
+    else:
+        cap = cv2.VideoCapture(cam)
+
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, desired_w)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, desired_h)
 
@@ -53,28 +60,44 @@ def main(output=False, cam=0, desired_w=1280, desired_h=720, fps_limit=0):
     prev_t = 0.0
     ema_count = None
 
+    frame_idx = 0
+    last_det = sv.Detections.empty()
+
     try:
         while True:
             if fps_limit > 0:
                 now = time.time()
                 sleep_for = (1.0 / fps_limit) - (now - prev_t)
-                if sleep_for > 0: time.sleep(sleep_for)
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
                 prev_t = time.time()
 
             ok, frame = cap.read()
-            if not ok: break
+            if not ok:
+                # loop video files
+                if not isinstance(cam, int):
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
+                else:
+                    break
+
             h, w = frame.shape[:2]
+            frame_idx += 1
 
             # scale zone to actual frame size
             zone_px = (ZONE_POLY_NORM * np.array([w, h])).astype(int)
             if zone is None or zone.frame_resolution_wh != (w, h):
                 zone = sv.PolygonZone(polygon=zone_px, frame_resolution_wh=(w, h))
 
-            # YOLO inference
-            result = model(frame, agnostic_nms=True, verbose=False)[0]
-            det = sv.Detections.from_ultralytics(result)
-            if det.class_id.size > 0:
-                det = det[det.class_id == 0]  # keep people only
+            # --- YOLO inference every N frames ---
+            if frame_idx % YOLO_SKIP == 0:
+                result = model(frame, imgsz=640, agnostic_nms=True, verbose=False)[0]
+                det = sv.Detections.from_ultralytics(result)
+                if det.class_id.size > 0:
+                    det = det[det.class_id == 0]  # people only
+                last_det = det
+            else:
+                det = last_det  # reuse previous detections
 
             # labels (optional)
             labels = []
@@ -102,7 +125,7 @@ def main(output=False, cam=0, desired_w=1280, desired_h=720, fps_limit=0):
 
             # ---- abnormal behavior (heuristic) ----
             ab_label, ab_conf = fight.process(frame)
-            abnormal = (ab_label == "fight") and (ab_conf >= 0.6)   # persistence lives inside FightDetector
+            abnormal = (ab_label == "fight") and (ab_conf >= 0.6)
 
             # update shared state
             update_latest(
@@ -125,11 +148,15 @@ def main(output=False, cam=0, desired_w=1280, desired_h=720, fps_limit=0):
 
             if not output:
                 cv2.imshow("Crowd Monitor", frame)
-                if cv2.waitKey(1) & 0xFF == 27: break
+                if cv2.waitKey(1) & 0xFF == 27:
+                    break
             else:
                 ok, jpeg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                if ok: yield jpeg.tobytes()
-
+                if ok:
+                    yield (b'--frame\r\n'
+                           b'Content-Type: image/jpeg\r\n\r\n' +
+                           jpeg.tobytes() +
+                           b'\r\n')
     finally:
         cap.release()
         cv2.destroyAllWindows()

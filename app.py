@@ -1,12 +1,7 @@
-# app.py
 from flask import Flask, render_template, Response, jsonify
 from main import main, LATEST, SLOCK
 
 app = Flask(__name__)
-
-def frame_stream():
-    for frame in main(output=True, fps_limit=0):   # set fps_limit=12 on weak CPU
-        yield (b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
 
 @app.route("/")
 def index():
@@ -14,12 +9,13 @@ def index():
 
 @app.route("/video")
 def video():
-    return Response(frame_stream(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    # Switch between webcam (0) and video file ("../static/fight.mp4")
+    return Response(main(output=True, cam="../static/fight.mp4"),
+                    mimetype="multipart/x-mixed-replace; boundary=frame")
 
 @app.route("/data")
 def data():
     with SLOCK:
-        # frontend expects these keys
         return jsonify({
             "count": LATEST["count"],
             "density": f'{LATEST["density_value"]:.2f} people/m²',
@@ -32,4 +28,4 @@ def data():
         })
 
 if __name__ == "__main__":
-    app.run(debug=True, threaded=True)
+    app.run(host="0.0.0.0", port=5000, debug=True, threaded=False)
