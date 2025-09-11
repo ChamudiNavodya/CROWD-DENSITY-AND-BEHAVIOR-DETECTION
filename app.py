@@ -1,40 +1,35 @@
+# app.py
 from flask import Flask, render_template, Response, jsonify
-from main import main
+from main import main, LATEST, SLOCK
 
 app = Flask(__name__)
 
-def generate():
-    for frame in main(output=True):
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+def frame_stream():
+    for frame in main(output=True, fps_limit=0):   # set fps_limit=12 on weak CPU
+        yield (b'--frame\r\nContent-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
 
-@app.route('/')
+@app.route("/")
 def index():
-    return render_template('index.html')
+    return render_template("index.html")
 
-@app.route('/video')
+@app.route("/video")
 def video():
-    return Response(generate(), mimetype='multipart/x-mixed-replace; boundary=frame')
+    return Response(frame_stream(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
-@app.route('/data')
+@app.route("/data")
 def data():
-    try:
-        with open("crowd_data.txt", "r") as f:
-            lines = f.readlines()
-            count = lines[0].split(":")[1].strip()
-            density = lines[1].split(":")[1].strip()
-            status = lines[2].split(":")[1].strip()
-            return jsonify({
-                "count": count,
-                "density": density,
-                "status": status
-            })
-    except:
+    with SLOCK:
+        # frontend expects these keys
         return jsonify({
-            "count": "0",
-            "density": "Loading...",
-            "status": "Loading..."
+            "count": LATEST["count"],
+            "density": f'{LATEST["density_value"]:.2f} people/m²',
+            "density_level": LATEST["density_level"],
+            "capacity_ratio": round(LATEST["capacity_ratio"], 2),
+            "abnormal": LATEST["abnormal"],
+            "abnormal_label": LATEST["abnormal_label"],
+            "abnormal_conf": round(LATEST["abnormal_conf"], 2),
+            "last_alert_ts": LATEST["last_alert_ts"],
         })
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=True, threaded=True)

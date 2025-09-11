@@ -1,30 +1,112 @@
-<!-- backend/templates/index.html -->
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <title>Crowd & Fight Detection</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-    <script>
-        async function fetchData() {
-            const res = await fetch('/data');
-            const data = await res.json();
-            document.getElementById('count').innerText = data.count;
-            document.getElementById('density').innerText = data.density;
-            document.getElementById('status').innerText = data.status;
+  <meta charset="utf-8" />
+  <title>Crowd & Fight Detection</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <script>
+    let alertActive = false;
+    let lastAlertTs = null;
+
+    function applyBadge(level) {
+      const el = document.getElementById('density-level');
+      el.classList.remove('badge-low','badge-medium','badge-high');
+      const l = (level||'').toLowerCase();
+      if (l === 'high') el.classList.add('badge-high');
+      else if (l === 'medium') el.classList.add('badge-medium');
+      else el.classList.add('badge-low');
+    }
+
+    function setConn(ok) {
+      const dot = document.getElementById('conn-dot');
+      dot.classList.toggle('ok', !!ok);
+      dot.classList.toggle('bad', !ok);
+    }
+
+    async function refresh() {
+      try {
+        const res = await fetch('{{ url_for("data") }}', { cache: "no-store" });
+        if (!res.ok) throw new Error(res.statusText);
+        const d = await res.json();
+
+        document.getElementById('count').textContent   = d.count ?? '—';
+        document.getElementById('density').textContent = d.density ?? '—';
+        const level = d.density_level ?? 'LOW';
+        document.getElementById('density-level').textContent = level;
+        document.getElementById('ratio').textContent = (d.capacity_ratio ?? '—');
+        applyBadge(level);
+
+        document.getElementById('ab-label').textContent = d.abnormal_label ?? 'normal';
+        document.getElementById('ab-conf').textContent  = (d.abnormal_conf ?? '—');
+
+        const banner = document.getElementById('alert-banner');
+        if (d.abnormal && !alertActive) {
+          banner.classList.add('show');
+          alertActive = true;
+          lastAlertTs = Date.now();
+          try { document.getElementById('beep').play(); } catch {}
+        } else if (!d.abnormal && alertActive) {
+          if (Date.now() - lastAlertTs > 1200) {
+            banner.classList.remove('show');
+            alertActive = false;
+          }
         }
-        setInterval(fetchData, 1000);
-    </script>
+        setConn(true);
+      } catch (e) {
+        setConn(false);
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      refresh();
+      setInterval(refresh, 1000);
+    });
+  </script>
 </head>
 <body>
+  <header class="header">
     <h1>Crowd Density & Abnormal Behavior Monitor</h1>
-    
-    <div class="info-panel">
-        <p><strong>Total People Count:</strong> <span id="count">Loading...</span></p>
-        <p><strong>Density:</strong> <span id="density">Loading...</span></p>
-        <p><strong>Density Status:</strong> <span id="status">Loading...</span></p>
+    <div class="conn">
+      <span id="conn-dot" class="dot"></span>
+      <span class="conn-text">Live</span>
     </div>
-    <div class="video-frame">
-        <img src="/video" />
-    </div>
+  </header>
+
+  <div id="alert-banner" class="alert-banner" role="alert">
+    ⚠️ Abnormal behavior detected
+  </div>
+  <audio id="beep" src="{{ url_for('static', filename='alert.mp3') }}"></audio>
+
+  <main class="layout">
+    <section class="video-frame">
+      <img src="{{ url_for('video') }}" alt="Live stream">
+    </section>
+
+    <section class="cards">
+      <div class="card">
+        <div class="label">Total People</div>
+        <div class="value" id="count">—</div>
+      </div>
+
+      <div class="card">
+        <div class="label">Density</div>
+        <div class="value" id="density">—</div>
+        <div class="sub">people/m²</div>
+      </div>
+
+      <div class="card">
+        <div class="label">Density Level</div>
+        <div class="value badge" id="density-level">—</div>
+        <div class="sub">Capacity ratio: <span id="ratio">—</span></div>
+      </div>
+
+      <div class="card">
+        <div class="label">Abnormal Behavior</div>
+        <div class="value" id="ab-label">normal</div>
+        <div class="sub">confidence: <span id="ab-conf">—</span></div>
+      </div>
+    </section>
+  </main>
 </body>
 </html>

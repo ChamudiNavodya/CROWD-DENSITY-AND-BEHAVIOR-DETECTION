@@ -1,87 +1,135 @@
-import cv2
-import numpy as np
+# main.py
+import cv2, time, numpy as np
+from threading import Lock
 from ultralytics import YOLO
 import supervision as sv
 
-# Normalized polygon covering the whole frame
-ZONE_POLYGON = np.array([[0, 0], [1, 0], [1, 1], [0, 1]])
-
-# Assumption: 1 meter = 100 pixels (adjust as needed)
-PIXELS_PER_METER = 100
-
-# Density threshold (people per m²) — tune this
-DENSITY_THRESHOLD = 2.0  # Example: above 2 people/m² = high crowd density
+from fight_detector import FightDetector, FightConfig
 
 
-def main(output=False):
-    cap = cv2.VideoCapture(0)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+# ---------- Shared state used by Flask ----------
+LATEST = {
+    "count": 0,
+    "density_value": 0.0,      # people/m^2 (if calibrated)
+    "density_level": "LOW",    # LOW | MEDIUM | HIGH
+    "capacity_ratio": 0.0,     # 0..1+ (count / CAPACITY)
+    "abnormal": False,
+    "abnormal_label": "normal",
+    "abnormal_conf": 0.0,
+    "last_alert_ts": None
+}
+SLOCK = Lock()
 
-    model = YOLO("yolov8l.pt")
-    box_annotator = sv.BoxAnnotator(thickness=2, text_thickness=2, text_scale=1)
+# ---------- Config ----------
+MODEL_PATH = "yolov8n.pt"      # swap to yolov8l.pt on GPU
+ZONE_POLY_NORM = np.array([[0,0],[1,0],[1,1],[0,1]], dtype=float)  # full frame
+PIXELS_PER_METER = 100.0       # quick calibration; update with homography if needed
+CAPACITY = 60                  # max safe people for this camera's zone
+BANDS = (0.50, 0.85)           # LOW ≤ 0.50 < MEDIUM ≤ 0.85 < HIGH
+EMA_ALPHA = 0.2                # temporal smoothing for count
 
-    # Scale polygon to frame size (still needed for density calculation)
-    zone_polygon = (ZONE_POLYGON * np.array([1280, 720])).astype(int)
-    zone = sv.PolygonZone(polygon=zone_polygon, frame_resolution_wh=(1280, 720))
+def density_band(ratio: float) -> str:
+    low, med = BANDS
+    if ratio > med: return "HIGH"
+    if ratio > low: return "MEDIUM"
+    return "LOW"
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+def update_latest(**kwargs):
+    with SLOCK:
+        for k,v in kwargs.items():
+            LATEST[k] = v
 
-        result = model(frame, agnostic_nms=True)[0]
-        detections = sv.Detections.from_yolov8(result)
-        detections = detections[detections.class_id == 0]  # Only people
+def main(output=False, cam=0, desired_w=1280, desired_h=720, fps_limit=0):
+    cap = cv2.VideoCapture(cam)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, desired_w)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, desired_h)
 
-        labels = [
-            f"{model.model.names[class_id]} {confidence:0.2f}"
-            for _, confidence, class_id, _ in detections
-        ]
-        frame = box_annotator.annotate(scene=frame, detections=detections, labels=labels)
+    model = YOLO(MODEL_PATH)
+    box_annot = sv.BoxAnnotator(thickness=2, text_thickness=2, text_scale=1)
+    fight = FightDetector(FightConfig())
 
-        # Trigger zone logic (for counting/density)
-        zone.trigger(detections=detections)
+    zone = None
+    zone_px = None
+    prev_t = 0.0
+    ema_count = None
 
-        # ----------- COUNT PEOPLE -------------
-        total_people = len(detections)
+    try:
+        while True:
+            if fps_limit > 0:
+                now = time.time()
+                sleep_for = (1.0 / fps_limit) - (now - prev_t)
+                if sleep_for > 0: time.sleep(sleep_for)
+                prev_t = time.time()
 
-        # ----------- CALCULATE DENSITY -------------
-        zone_area_pixels = cv2.contourArea(zone_polygon)
-        zone_area_m2 = zone_area_pixels / (PIXELS_PER_METER ** 2)
+            ok, frame = cap.read()
+            if not ok: break
+            h, w = frame.shape[:2]
 
-        if zone_area_m2 == 0:
-            density = 0
-        else:
-            density = total_people / zone_area_m2
+            # scale zone to actual frame size
+            zone_px = (ZONE_POLY_NORM * np.array([w, h])).astype(int)
+            if zone is None or zone.frame_resolution_wh != (w, h):
+                zone = sv.PolygonZone(polygon=zone_px, frame_resolution_wh=(w, h))
 
-        # ----------- CLASSIFY CROWD DENSITY LEVEL -------------
-        if density > DENSITY_THRESHOLD:
-            density_status = "High Crowd Density"
-        else:
-            density_status = "Low Crowd Density"
+            # YOLO inference
+            result = model(frame, agnostic_nms=True, verbose=False)[0]
+            det = sv.Detections.from_ultralytics(result)
+            if det.class_id.size > 0:
+                det = det[det.class_id == 0]  # keep people only
 
-        # ----------- SAVE TO FILE -------------
-        with open("crowd_data.txt", "w") as f:
-            f.write(f"Total People Count: {total_people}\n")
-            f.write(f"Density: {density:.2f} people/m²\n")
-            f.write(f"Density Status: {density_status}\n")
+            # labels (optional)
+            labels = []
+            if det.class_id.size > 0:
+                for conf, cid in zip(det.confidence, det.class_id):
+                    name = model.names.get(int(cid), str(cid))
+                    labels.append(f"{name} {conf:.2f}")
 
-        # ----------- DISPLAY INFO ON SCREEN -------------
-        if not output:
-            cv2.putText(frame, f"People: {total_people}", (30, 40),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 0), 3)
-            cv2.putText(frame, f"Density: {density:.2f} people/m²", (30, 90),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 0), 3)
-            cv2.putText(frame, f"Status: {density_status}", (30, 140),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.2, (225, 225, 255), 3)
+            frame = box_annot.annotate(scene=frame, detections=det, labels=labels)
+            zone.trigger(detections=det)
 
-            cv2.imshow("Crowd Density Detection", frame)
-            if cv2.waitKey(1) == 27:  # ESC to exit
-                break
-        else:
-            ret, jpeg = cv2.imencode('.jpg', frame)
-            yield jpeg.tobytes()
+            # ---- people count (EMA smoothing) ----
+            raw_count = len(det)
+            ema_count = raw_count if ema_count is None else (EMA_ALPHA*raw_count + (1-EMA_ALPHA)*ema_count)
+            count = int(round(ema_count))
 
-    cap.release()
-    cv2.destroyAllWindows()
+            # ---- density (people/m^2) ----
+            area_px = cv2.contourArea(zone_px)
+            area_m2 = area_px / (PIXELS_PER_METER**2) if PIXELS_PER_METER > 0 else 0.0
+            density_val = (count / area_m2) if area_m2 > 0 else 0.0
+
+            # ---- capacity band ----
+            ratio = count / max(1, CAPACITY)
+            level = density_band(ratio)
+
+            # ---- abnormal behavior (heuristic) ----
+            ab_label, ab_conf = fight.process(frame)
+            abnormal = (ab_label == "fight") and (ab_conf >= 0.6)   # persistence lives inside FightDetector
+
+            # update shared state
+            update_latest(
+                count=count,
+                density_value=float(density_val),
+                density_level=level,
+                capacity_ratio=float(ratio),
+                abnormal=abnormal,
+                abnormal_label=ab_label,
+                abnormal_conf=float(ab_conf),
+                last_alert_ts=time.time() if abnormal else LATEST.get("last_alert_ts")
+            )
+
+            # HUD overlay
+            cv2.putText(frame, f"People: {count}", (30, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0,255,0), 3)
+            cv2.putText(frame, f"Density: {density_val:.2f} people/m^2", (30, 90), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255,255,0), 3)
+            cv2.putText(frame, f"Level: {level} ({ratio:.2f} of {CAPACITY})", (30, 140), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255,255,255), 3)
+            if abnormal:
+                cv2.putText(frame, f"ALERT: {ab_label.upper()} ({ab_conf:.2f})", (30, 190), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0,0,255), 3)
+
+            if not output:
+                cv2.imshow("Crowd Monitor", frame)
+                if cv2.waitKey(1) & 0xFF == 27: break
+            else:
+                ok, jpeg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if ok: yield jpeg.tobytes()
+
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
